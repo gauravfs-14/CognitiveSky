@@ -241,8 +241,12 @@ def hardened_label_and_migrate(sent_tok, sent_model, sentiment_labels, emot_tok,
         text = re.sub(r"[^\w\s]", "", text)
         return text.lower()
     
-    texts = [preprocess_text(post.get("text", ""))[:300] for post in unlabeled_posts if len(post.get("text", "")) > 30]
-    print(f"🔒 Valid posts with URI: {len(unlabeled_posts)}")
+    # One cleaned text per fetched post, in the same order, so that label i always belongs to
+    # unlabeled_posts[i]. Previously posts of 30 characters or fewer were dropped from `texts`
+    # only, which shifted every later label onto a different post and dropped the batch tail.
+    texts = [preprocess_text(post.get("text") or "")[:300] for post in unlabeled_posts]
+    has_content = [len(post.get("text") or "") > 30 for post in unlabeled_posts]
+    print(f"🔒 Posts to label: {len(texts)} ({sum(has_content)} longer than 30 characters)")
 
     # --- NLP Labeling ---
     print("🤖 Running sentiment and emotion labeling...")
@@ -250,7 +254,7 @@ def hardened_label_and_migrate(sent_tok, sent_model, sentiment_labels, emot_tok,
         sentiments = fast_infer(texts, sent_tok, sent_model, sentiment_labels)
     except Exception as e:
         print(f"❌ Sentiment labeling failed: {e}")
-        sentiments = ["neutral"] * len(texts)
+        sentiments = [sentiment_labels[1]] * len(texts)  # neutral class (label_1)
 
     try:
         emotions = fast_infer(texts, emot_tok, emot_model, emotion_labels)
@@ -262,10 +266,13 @@ def hardened_label_and_migrate(sent_tok, sent_model, sentiment_labels, emot_tok,
     print("🧠 Performing topic modeling...")
     try:
         vectorizer = TfidfVectorizer(max_features=200, stop_words='english')
-        X = vectorizer.fit_transform(texts)
+        # Fit on posts with enough content, then assign a topic to every post.
+        vectorizer.fit([t for t, ok in zip(texts, has_content) if ok])
+        X = vectorizer.transform(texts)
         from sklearn.decomposition import MiniBatchNMF
         nmf = MiniBatchNMF(n_components=8, random_state=42, batch_size=128)
-        W = nmf.fit_transform(X)
+        nmf.fit(X[[i for i, ok in enumerate(has_content) if ok]])
+        W = nmf.transform(X)
         topic_words = [
             [vectorizer.get_feature_names_out()[i] for i in topic.argsort()[:-6:-1]]
             for topic in nmf.components_
@@ -287,6 +294,11 @@ def hardened_label_and_migrate(sent_tok, sent_model, sentiment_labels, emot_tok,
             ingestion_time, sentiment, emotion, topic
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
+
+    if not (len(sentiments) == len(emotions) == len(topics) == len(unlabeled_posts)):
+        print(f"❌ Label count mismatch ({len(sentiments)}, {len(emotions)}, {len(topics)}) "
+              f"for {len(unlabeled_posts)} posts; aborting before insert.")
+        exit(1)
 
     values = []
     for i, post in enumerate(unlabeled_posts):
